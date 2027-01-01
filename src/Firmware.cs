@@ -164,9 +164,9 @@ partial class Duo {
 			MaximizeBox = false,
 			MinimizeBox = false,
 			StartPosition = FormStartPosition.CenterParent,
-			ClientSize = new Size(860, 470),
-			DoubleBuffered = true
+			ClientSize = new Size(860, 470)
 		};
+		typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(f, true, null);
 		f.Paint += delegate(object sender, PaintEventArgs e) {
 			var g = e.Graphics;
 			g.SmoothingMode = SmoothingMode.AntiAlias;

@@ -45,6 +45,8 @@ jobs:
           Compress-Archive -Path dist\DuoControl.exe -DestinationPath dist\DuoControl.zip -Force
           Copy-Item shots\main.png dist\main.png
           Copy-Item shots\firmware.png dist\firmware.png
+          if (Test-Path shots\main.png.method.txt) { Copy-Item shots\main.png.method.txt dist\main-method.txt }
+          if (Test-Path shots\firmware.png.method.txt) { Copy-Item shots\firmware.png.method.txt dist\firmware-method.txt }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -74,4 +76,29 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag dist\DuoControl.exe dist\DuoControl.zip --repo $env:GH_REPO --title "DuoControl $tag" --notes "Неофициальная панель управления JBL Quantum Duo.`n`nСкачайте DuoControl.exe или DuoControl.zip. Прошивка колонок в релиз не входит: программа загружает официальный архив V46 с сайта JBL и проверяет SHA-256.`n`nUnofficial control panel for JBL Quantum Duo. Firmware is downloaded from the official JBL site and verified by SHA-256."
+          $exeHash = (Get-FileHash dist\DuoControl.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash dist\DuoControl.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notes = @(
+            "## DuoControl $tag",
+            "",
+            "Неофициальная панель управления JBL Quantum Duo для Windows.",
+            "",
+            "### Что нового",
+            "- Тёмная строка заголовка и рамка окна на Windows 10/11.",
+            "- Тёмные меню трея, флажок автозапуска и диалоги подтверждения.",
+            "- Если системные вызовы тёмной рамки недоступны, программа продолжает работать со стандартной рамкой.",
+            "",
+            "### Скачать",
+            "- DuoControl.exe — SHA-256 $exeHash",
+            "- DuoControl.zip — SHA-256 $zipHash",
+            "",
+            "Прошивка колонок в релиз не входит. Программа загружает официальный архив V46 с сайта JBL и проверяет SHA-256.",
+            "",
+            "![Главное окно](https://raw.githubusercontent.com/freeon1989/DuoControl/$tag/docs/main.png)",
+            "",
+            "![Диалог прошивки](https://raw.githubusercontent.com/freeon1989/DuoControl/$tag/docs/firmware.png)",
+            "",
+            "Unofficial control panel for JBL Quantum Duo. Not affiliated with JBL or Harman."
+          ) -join "`n"
+          $notes | Set-Content -Path notes.md -Encoding utf8
+          gh release create $tag dist\DuoControl.exe dist\DuoControl.zip --repo $env:GH_REPO --title "DuoControl $tag" --notes-file notes.md

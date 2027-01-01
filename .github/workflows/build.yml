@@ -60,6 +60,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: DuoControl
@@ -69,6 +71,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag dist\DuoControl.exe dist\DuoControl.zip --title "DuoControl $tag" --notes "Неофициальная панель управления JBL Quantum Duo.`n`nСкачайте DuoControl.exe или DuoControl.zip. Прошивка колонок в релиз не входит: программа загружает официальный архив V46 с сайта JBL и проверяет SHA-256.`n`nUnofficial control panel for JBL Quantum Duo. Firmware is downloaded from the official JBL site and verified by SHA-256."
+          gh release create $tag dist\DuoControl.exe dist\DuoControl.zip --repo $env:GH_REPO --title "DuoControl $tag" --notes "Неофициальная панель управления JBL Quantum Duo.`n`nСкачайте DuoControl.exe или DuoControl.zip. Прошивка колонок в релиз не входит: программа загружает официальный архив V46 с сайта JBL и проверяет SHA-256.`n`nUnofficial control panel for JBL Quantum Duo. Firmware is downloaded from the official JBL site and verified by SHA-256."

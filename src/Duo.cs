@@ -58,7 +58,7 @@ partial class Duo : Form {
 	int level = -1, start = 20;
 	bool muted, online, guide, drag, shotMode;
 	Button silence, help;
-	CheckBox boot;
+	DarkCheck boot;
 	Label status;
 	System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
@@ -135,11 +135,64 @@ partial class Duo : Form {
 		}
 	}
 
+	[StructLayout(LayoutKind.Sequential)]
+	struct RECT { public int Left, Top, Right, Bottom; }
+
+	[DllImport("user32.dll")]
+	static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+	[DllImport("user32.dll")]
+	static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+	[DllImport("user32.dll")]
+	static extern bool SetForegroundWindow(IntPtr hWnd);
+
 	static void SaveShot(Form f, string path) {
+		f.Activate();
+		f.BringToFront();
+		SetForegroundWindow(f.Handle);
+		Application.DoEvents();
+		Thread.Sleep(120);
+		Application.DoEvents();
+		RECT rect;
+		if (GetWindowRect(f.Handle, out rect)) {
+			int w = Math.Max(1, rect.Right - rect.Left);
+			int h = Math.Max(1, rect.Bottom - rect.Top);
+			using (Bitmap bmp = new Bitmap(w, h)) {
+				bool printed = false;
+				using (Graphics g = Graphics.FromImage(bmp)) {
+					IntPtr hdc = g.GetHdc();
+					try { printed = PrintWindow(f.Handle, hdc, 2); }
+					finally { g.ReleaseHdc(hdc); }
+				}
+				if (!printed || ShotLooksBlank(bmp)) {
+					using (Graphics g = Graphics.FromImage(bmp))
+						g.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(w, h));
+				}
+				if (!ShotLooksBlank(bmp)) {
+					bmp.Save(path, ImageFormat.Png);
+					File.WriteAllText(path + ".method.txt", printed ? "PrintWindow" : "CopyFromScreen");
+					return;
+				}
+			}
+		}
 		using (Bitmap bmp = new Bitmap(Math.Max(1, f.Width), Math.Max(1, f.Height))) {
 			f.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
 			bmp.Save(path, ImageFormat.Png);
+			File.WriteAllText(path + ".method.txt", "DrawToBitmap");
 		}
+	}
+
+	static bool ShotLooksBlank(Bitmap bmp) {
+		int dark = 0, samples = 0;
+		for (int y = 0; y < bmp.Height; y += Math.Max(1, bmp.Height / 12)) {
+			for (int x = 0; x < bmp.Width; x += Math.Max(1, bmp.Width / 12)) {
+				Color c = bmp.GetPixel(x, y);
+				samples++;
+				if (c.R < 8 && c.G < 8 && c.B < 8) dark++;
+			}
+		}
+		return samples > 0 && dark * 10 >= samples * 9;
 	}
 
 	void OpenPanel() { Show(); WindowState = FormWindowState.Normal; Activate(); }
@@ -172,6 +225,7 @@ partial class Duo : Form {
 		ForeColor = Color.White;
 		Font = new Font("Segoe UI", 10, FontStyle.Bold, GraphicsUnit.Point);
 		SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+		Dark.Attach(this);
 		Directory.CreateDirectory(root);
 		int n;
 		if (File.Exists(ini) && int.TryParse(File.ReadAllText(ini).Trim(), out n)) start = Math.Max(0, Math.Min(100, n));
@@ -192,12 +246,10 @@ partial class Duo : Form {
 		Btn("−", 396, 268, 51, delegate { Save(start - 5); });
 		Btn("+", 629, 268, 51, delegate { Save(start + 5); });
 		Btn("Применить сейчас", 396, 314, 284, delegate { Audio(start); }).BackColor = Color.FromArgb(207, 61, 0);
-		boot = new CheckBox {
+		boot = new DarkCheck {
 			Text = "Запускать вместе с Windows",
 			Bounds = new Rectangle(396, 362, 287, 32),
-			BackColor = Color.FromArgb(28, 30, 34),
-			ForeColor = Color.White,
-			Cursor = Cursors.Hand
+			Font = Font
 		};
 		boot.Checked = RunValuePresent();
 		boot.CheckedChanged += delegate { SetAutostart(boot.Checked); };
@@ -214,6 +266,7 @@ partial class Duo : Form {
 			menu.Items.Add("Открыть Quantum Duo", null, delegate { OpenPanel(); });
 			menu.Items.Add("Звук вкл. / выкл.", null, delegate { Audio(-2); });
 			menu.Items.Add("Выход", null, delegate { tray.Visible = false; tray.Dispose(); Application.Exit(); });
+			Dark.StyleMenu(menu);
 			tray.ContextMenuStrip = menu;
 			FormClosing += delegate(object o, FormClosingEventArgs e) {
 				if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
@@ -245,7 +298,7 @@ partial class Duo : Form {
 
 	static void OpenUri(string uri) {
 		try { Process.Start(uri); }
-		catch (Exception ex) { MessageBox.Show(ex.Message, "Quantum Duo"); }
+		catch (Exception ex) { Dark.Alert(null, ex.Message, "Quantum Duo"); }
 	}
 
 	void Toggle() {

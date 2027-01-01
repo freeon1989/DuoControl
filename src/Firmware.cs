@@ -167,6 +167,7 @@ partial class Duo {
 			ClientSize = new Size(860, 470)
 		};
 		typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(f, true, null);
+		Dark.Attach(f);
 		f.Paint += delegate(object sender, PaintEventArgs e) {
 			var g = e.Graphics;
 			g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -216,7 +217,7 @@ partial class Duo {
 			} catch (Exception ex) {
 				if (!f.IsDisposed) {
 					remote.Text = "Не удалось скачать или проверить архив V46.";
-					MessageBox.Show(f, ex.Message, "Загрузка не удалась");
+					Dark.Alert(f, ex.Message, "Загрузка не удалась");
 				}
 			}
 			if (!f.IsDisposed) { download.Enabled = true; check.Enabled = true; scan(); }
@@ -224,7 +225,7 @@ partial class Duo {
 		install.Click += delegate {
 			scan();
 			if (!online || !ok) return;
-			if (MessageBox.Show(f, "Запустить официальный установщик V46? Программа JBL не подписана и запросит права администратора. Закройте аудиоприложения и сохраняйте подключение до сообщения об успехе.", "JBL Quantum Duo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+			if (!Dark.Confirm(f, "Запустить официальный установщик V46? Программа JBL не подписана и запросит права администратора. Закройте аудиоприложения и сохраняйте подключение до сообщения об успехе.", "JBL Quantum Duo")) return;
 			try {
 				string path = Prepare();
 				var proc = Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true });
@@ -248,7 +249,7 @@ partial class Duo {
 					remote.Text = "Установщик закрыт. Результат указан в сообщении JBL.";
 				};
 				watch.Start();
-			} catch (Exception ex) { MessageBox.Show(f, ex.Message, "Установка не запущена"); }
+			} catch (Exception ex) { Dark.Alert(f, ex.Message, "Установка не запущена"); }
 		};
 		return f;
 	}

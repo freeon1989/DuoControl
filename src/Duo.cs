@@ -49,6 +49,8 @@ partial class Duo : Form {
 	static EventWaitHandle wake;
 	static string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DuoControl");
 	static string ini = Path.Combine(root, "level.txt");
+	static string autoIni = Path.Combine(root, "autoapply.txt");
+	static string logPath = Path.Combine(root, "log.txt");
 	const string run = @"Software\Microsoft\Windows\CurrentVersion\Run";
 	static Color orange = Color.FromArgb(255, 83, 12), bg = Color.FromArgb(17, 18, 21), card = Color.FromArgb(32, 34, 39), soft = Color.FromArgb(181, 185, 196);
 	static Image art;
@@ -56,9 +58,11 @@ partial class Duo : Form {
 	Devices list;
 	string endpointId;
 	int level = -1, start = 20;
-	bool muted, online, guide, drag, shotMode;
+	bool muted, online, guide, drag, shotMode, autoApply = true, everOnline;
+	int missCount;
+	DateTime absentSince;
 	Button silence, help;
-	DarkCheck boot;
+	DarkCheck boot, auto;
 	Label status;
 	System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
@@ -229,6 +233,7 @@ partial class Duo : Form {
 		Directory.CreateDirectory(root);
 		int n;
 		if (File.Exists(ini) && int.TryParse(File.ReadAllText(ini).Trim(), out n)) start = Math.Max(0, Math.Min(100, n));
+		if (File.Exists(autoIni) && File.ReadAllText(autoIni).Trim() == "0") autoApply = false;
 		status = new Label {
 			Bounds = new Rectangle(360, 22, 328, 36),
 			TextAlign = ContentAlignment.MiddleRight,
@@ -254,6 +259,17 @@ partial class Duo : Form {
 		boot.Checked = RunValuePresent();
 		boot.CheckedChanged += delegate { SetAutostart(boot.Checked); };
 		Controls.Add(boot);
+		auto = new DarkCheck {
+			Text = "Автогромкость при подключении",
+			Bounds = new Rectangle(396, 396, 292, 32),
+			Font = Font,
+			Checked = autoApply
+		};
+		auto.CheckedChanged += delegate {
+			autoApply = auto.Checked;
+			try { File.WriteAllText(autoIni, autoApply ? "1" : "0"); } catch (Exception) { }
+		};
+		Controls.Add(auto);
 		help = Btn("Подсветка и сон", 24, 548, 160, Toggle);
 		Btn("Микшер Windows", 192, 548, 150, delegate { OpenUri("ms-settings:apps-volume"); });
 		Btn("Настройки звука", 350, 548, 150, delegate { OpenUri("ms-settings:sound"); });
@@ -318,14 +334,40 @@ partial class Duo : Form {
 	static string ReadProp(RegistryKey props, string name) {
 		if (props == null) return "";
 		object v = props.GetValue(name);
-		return v as string ?? "";
+		string s = v as string;
+		if (s != null) return s;
+		byte[] raw = v as byte[];
+		if (raw == null || raw.Length < 4) return "";
+		try {
+			string uni = System.Text.Encoding.Unicode.GetString(raw).TrimEnd('\0');
+			if (uni.IndexOf('\0') < 0 && uni.Length > 0) return uni;
+		} catch (Exception) { }
+		return "";
+	}
+
+	static int ReadState(RegistryKey dev) {
+		object st = dev.GetValue("DeviceState");
+		if (st is int) return (int)st;
+		if (st is uint) return unchecked((int)(uint)st);
+		return 0;
+	}
+
+	static bool EndpointListed(string id) {
+		if (string.IsNullOrEmpty(id)) return false;
+		int dot = id.LastIndexOf('.');
+		if (dot < 0 || dot + 1 >= id.Length) return false;
+		try {
+			using (var dev = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\" + id.Substring(dot + 1)))
+				return dev != null;
+		} catch (Exception) { return false; }
 	}
 
 	static string FindEndpointId() {
 		try {
 			using (var render = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render")) {
 				if (render == null) return null;
-				string fallback = null;
+				string best = null;
+				int bestScore = int.MinValue;
 				foreach (string guid in render.GetSubKeyNames()) {
 					using (var dev = render.OpenSubKey(guid)) {
 						if (dev == null) continue;
@@ -336,16 +378,43 @@ partial class Duo : Form {
 								+ ReadProp(props, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
 						}
 						if (name.IndexOf("Quantum Duo", StringComparison.OrdinalIgnoreCase) < 0) continue;
-						string id = "{0.0.0.00000000}." + guid;
-						object st = dev.GetValue("DeviceState");
-						int state = st is int ? (int)st : 0;
-						if (state == 1) return id;
-						if (fallback == null) fallback = id;
+						int state = ReadState(dev);
+						int score = (state & 1) != 0 ? 100 : 0;
+						if (name.IndexOf("Speaker", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Динамик", StringComparison.OrdinalIgnoreCase) >= 0)
+							score += 20;
+						if (score > bestScore) {
+							bestScore = score;
+							best = "{0.0.0.00000000}." + guid;
+						}
 					}
 				}
-				return fallback;
+				return best;
 			}
 		} catch (Exception) { return null; }
+	}
+
+	static void LogVolume(string reason, int value) {
+		try {
+			Directory.CreateDirectory(root);
+			File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " set " + value + "% reason=" + reason + Environment.NewLine);
+			var info = new FileInfo(logPath);
+			if (info.Exists && info.Length > 256 * 1024) {
+				string[] lines = File.ReadAllLines(logPath);
+				int keep = Math.Min(lines.Length, 400);
+				string[] tail = new string[keep];
+				Array.Copy(lines, lines.Length - keep, tail, 0, keep);
+				File.WriteAllLines(logPath, tail);
+			}
+		} catch (Exception) { }
+	}
+
+	void NoteMiss() {
+		missCount++;
+		if (missCount < 5) return;
+		online = false;
+		if (absentSince == DateTime.MinValue) absentSince = DateTime.UtcNow;
+		endpointId = null;
+		if (list != null) { try { Marshal.ReleaseComObject(list); } catch (Exception) { } list = null; }
 	}
 
 	void Audio(int cmd) {
@@ -354,35 +423,52 @@ partial class Duo : Form {
 		bool was = online;
 		int prev = level;
 		bool m = muted;
+		bool reached = false;
 		try {
 			if (list == null) list = (Devices)new Enumerator();
-			if (string.IsNullOrEmpty(endpointId)) endpointId = FindEndpointId();
+			if (!EndpointListed(endpointId)) endpointId = FindEndpointId();
 			if (string.IsNullOrEmpty(endpointId)) throw new COMException();
 			list.GetDevice(endpointId, out d);
 			int state;
 			d.State(out state);
-			online = state == 1;
-			if (online) {
-				Guid iid = typeof(Volume).GUID, ctx = Guid.Empty;
-				d.Activate(ref iid, 23, IntPtr.Zero, out v);
-				if (!was && cmd == -1) cmd = start;
-				int mute;
-				v.GetMute(out mute);
-				if (cmd == -2) { mute = 1 - mute; v.SetMute(mute, ref ctx); }
-				if (cmd >= 0) v.Set(cmd / 100f, ref ctx);
-				float value;
-				v.Get(out value);
-				level = (int)Math.Round(value * 100);
-				muted = mute != 0;
+			if (state != 1) throw new COMException();
+			Guid iid = typeof(Volume).GUID, ctx = Guid.Empty;
+			d.Activate(ref iid, 23, IntPtr.Zero, out v);
+			string reason = null;
+			if (cmd == -1 && autoApply) {
+				if (!everOnline) { cmd = start; reason = "startup"; }
+				else if (!online && absentSince != DateTime.MinValue && DateTime.UtcNow - absentSince >= TimeSpan.FromSeconds(3)) {
+					cmd = start;
+					reason = "reconnect";
+				}
+			} else if (cmd >= 0) reason = "user";
+			int mute;
+			v.GetMute(out mute);
+			if (cmd == -2) {
+				mute = 1 - mute;
+				v.SetMute(mute, ref ctx);
+				LogVolume(mute != 0 ? "mute-on" : "mute-off", level < 0 ? 0 : level);
 			}
+			if (cmd >= 0) {
+				v.Set(cmd / 100f, ref ctx);
+				LogVolume(reason ?? "user", cmd);
+			}
+			float value;
+			v.Get(out value);
+			level = (int)Math.Round(value * 100);
+			muted = mute != 0;
+			online = true;
+			everOnline = true;
+			missCount = 0;
+			absentSince = DateTime.MinValue;
+			reached = true;
 		} catch (Exception) {
-			online = false;
-			endpointId = null;
-			if (list != null) { try { Marshal.ReleaseComObject(list); } catch (Exception) { } list = null; }
+			NoteMiss();
 		} finally {
 			if (v != null) Marshal.ReleaseComObject(v);
 			if (d != null) Marshal.ReleaseComObject(d);
 		}
+		if (!reached && was == online && status.Text != "") return;
 		if (was == online && prev == level && m == muted && status.Text != "") return;
 		status.Text = online ? "●   USB   /   Подключено" : "○   USB   /   Нет подключения";
 		status.ForeColor = online ? Color.FromArgb(97, 226, 168) : soft;

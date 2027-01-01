@@ -30,8 +30,8 @@ interface Device {
 
 [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface Volume {
-	void Register();
-	void Unregister();
+	void Register(VolumeCallback sink);
+	void Unregister(VolumeCallback sink);
 	void Count(out uint count);
 	void SetDb();
 	void Set(float value, ref Guid context);
@@ -45,10 +45,36 @@ interface Volume {
 	void GetMute(out int mute);
 }
 
+[ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface VolumeCallback {
+	void OnNotify(IntPtr notify);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+struct VolumeNotice {
+	public Guid context;
+	public int muted;
+	public float master;
+	public uint channels;
+}
+
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+sealed class VolumeSink : VolumeCallback {
+	readonly Duo owner;
+	public VolumeSink(Duo owner) { this.owner = owner; }
+	public void OnNotify(IntPtr notify) {
+		try { owner.OnVolumeNotice(notify); } catch (Exception) { }
+	}
+}
+
 partial class Duo : Form {
+	internal static readonly Guid SelfContext = new Guid("7C2E9A41-6B18-4D55-9F0A-2E8C1B7D4A90");
 	static EventWaitHandle wake;
 	static string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DuoControl");
 	static string ini = Path.Combine(root, "level.txt");
+	static string autoIni = Path.Combine(root, "autoapply.txt");
+	static string logPath = Path.Combine(root, "log.txt");
+	static string lockIni = Path.Combine(root, "lock.txt");
 	const string run = @"Software\Microsoft\Windows\CurrentVersion\Run";
 	static Color orange = Color.FromArgb(255, 83, 12), bg = Color.FromArgb(17, 18, 21), card = Color.FromArgb(32, 34, 39), soft = Color.FromArgb(181, 185, 196);
 	static Image art;
@@ -56,9 +82,16 @@ partial class Duo : Form {
 	Devices list;
 	string endpointId;
 	int level = -1, start = 20;
-	bool muted, online, guide, drag, shotMode;
+	bool muted, online, guide, drag, shotMode, autoApply = true, lockVolume, everOnline, restoring;
+	int missCount, lockLevel = -1;
+	DateTime absentSince;
 	Button silence, help;
-	DarkCheck boot;
+	DarkCheck boot, auto, hold;
+	Device watchDevice;
+	Volume watchVolume;
+	VolumeSink sink;
+	IntPtr keyHook;
+	HookProc hookProc;
 	Label status;
 	System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
@@ -229,6 +262,8 @@ partial class Duo : Form {
 		Directory.CreateDirectory(root);
 		int n;
 		if (File.Exists(ini) && int.TryParse(File.ReadAllText(ini).Trim(), out n)) start = Math.Max(0, Math.Min(100, n));
+		if (File.Exists(autoIni) && File.ReadAllText(autoIni).Trim() == "0") autoApply = false;
+		if (File.Exists(lockIni) && File.ReadAllText(lockIni).Trim() == "1") lockVolume = true;
 		status = new Label {
 			Bounds = new Rectangle(360, 22, 328, 36),
 			TextAlign = ContentAlignment.MiddleRight,
@@ -254,6 +289,30 @@ partial class Duo : Form {
 		boot.Checked = RunValuePresent();
 		boot.CheckedChanged += delegate { SetAutostart(boot.Checked); };
 		Controls.Add(boot);
+		auto = new DarkCheck {
+			Text = "Автогромкость при подключении",
+			Bounds = new Rectangle(396, 396, 292, 32),
+			Font = Font,
+			Checked = autoApply
+		};
+		auto.CheckedChanged += delegate {
+			autoApply = auto.Checked;
+			try { File.WriteAllText(autoIni, autoApply ? "1" : "0"); } catch (Exception) { }
+		};
+		Controls.Add(auto);
+		hold = new DarkCheck {
+			Text = "Удерживать выбранную громкость",
+			Bounds = new Rectangle(396, 430, 292, 32),
+			Font = Font,
+			Checked = lockVolume
+		};
+		hold.CheckedChanged += delegate {
+			lockVolume = hold.Checked;
+			if (lockVolume && level >= 0) lockLevel = level;
+			try { File.WriteAllText(lockIni, lockVolume ? "1" : "0"); } catch (Exception) { }
+			LogLine("lock " + (lockVolume ? "on" : "off") + " level=" + lockLevel);
+		};
+		Controls.Add(hold);
 		help = Btn("Подсветка и сон", 24, 548, 160, Toggle);
 		Btn("Микшер Windows", 192, 548, 150, delegate { OpenUri("ms-settings:apps-volume"); });
 		Btn("Настройки звука", 350, 548, 150, delegate { OpenUri("ms-settings:sound"); });
@@ -275,6 +334,8 @@ partial class Duo : Form {
 			timer.Interval = 600;
 			timer.Tick += delegate { if (wake != null && wake.WaitOne(0)) OpenPanel(); Audio(-1); };
 			timer.Start();
+			StartKeyHook();
+			FormClosed += delegate { StopWatch(); StopKeyHook(); };
 		}
 		Audio(-1);
 	}
@@ -318,14 +379,40 @@ partial class Duo : Form {
 	static string ReadProp(RegistryKey props, string name) {
 		if (props == null) return "";
 		object v = props.GetValue(name);
-		return v as string ?? "";
+		string s = v as string;
+		if (s != null) return s;
+		byte[] raw = v as byte[];
+		if (raw == null || raw.Length < 4) return "";
+		try {
+			string uni = System.Text.Encoding.Unicode.GetString(raw).TrimEnd('\0');
+			if (uni.IndexOf('\0') < 0 && uni.Length > 0) return uni;
+		} catch (Exception) { }
+		return "";
+	}
+
+	static int ReadState(RegistryKey dev) {
+		object st = dev.GetValue("DeviceState");
+		if (st is int) return (int)st;
+		if (st is uint) return unchecked((int)(uint)st);
+		return 0;
+	}
+
+	static bool EndpointListed(string id) {
+		if (string.IsNullOrEmpty(id)) return false;
+		int dot = id.LastIndexOf('.');
+		if (dot < 0 || dot + 1 >= id.Length) return false;
+		try {
+			using (var dev = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\" + id.Substring(dot + 1)))
+				return dev != null;
+		} catch (Exception) { return false; }
 	}
 
 	static string FindEndpointId() {
 		try {
 			using (var render = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render")) {
 				if (render == null) return null;
-				string fallback = null;
+				string best = null;
+				int bestScore = int.MinValue;
 				foreach (string guid in render.GetSubKeyNames()) {
 					using (var dev = render.OpenSubKey(guid)) {
 						if (dev == null) continue;
@@ -336,16 +423,127 @@ partial class Duo : Form {
 								+ ReadProp(props, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
 						}
 						if (name.IndexOf("Quantum Duo", StringComparison.OrdinalIgnoreCase) < 0) continue;
-						string id = "{0.0.0.00000000}." + guid;
-						object st = dev.GetValue("DeviceState");
-						int state = st is int ? (int)st : 0;
-						if (state == 1) return id;
-						if (fallback == null) fallback = id;
+						int state = ReadState(dev);
+						int score = (state & 1) != 0 ? 100 : 0;
+						if (name.IndexOf("Speaker", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Динамик", StringComparison.OrdinalIgnoreCase) >= 0)
+							score += 20;
+						if (score > bestScore) {
+							bestScore = score;
+							best = "{0.0.0.00000000}." + guid;
+						}
 					}
 				}
-				return fallback;
+				return best;
 			}
 		} catch (Exception) { return null; }
+	}
+
+	static readonly object logLock = new object();
+
+	static void LogLine(string text) {
+		try {
+			lock (logLock) {
+				Directory.CreateDirectory(root);
+				File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text + Environment.NewLine);
+				var info = new FileInfo(logPath);
+				if (info.Exists && info.Length > 256 * 1024) {
+					string[] lines = File.ReadAllLines(logPath);
+					int keep = Math.Min(lines.Length, 400);
+					string[] tail = new string[keep];
+					Array.Copy(lines, lines.Length - keep, tail, 0, keep);
+					File.WriteAllLines(logPath, tail);
+				}
+			}
+		} catch (Exception) { }
+	}
+
+	static void LogVolume(string reason, int value) {
+		LogLine("set " + value + "% reason=" + reason + " self=yes context=" + SelfContext.ToString("B"));
+	}
+
+	internal void OnVolumeNotice(IntPtr notify) {
+		if (notify == IntPtr.Zero) return;
+		VolumeNotice data = (VolumeNotice)Marshal.PtrToStructure(notify, typeof(VolumeNotice));
+		int next = (int)Math.Round(data.master * 100);
+		int prev = level;
+		bool self = data.context == SelfContext;
+		LogLine("change " + prev + "% -> " + next + "% mute=" + (data.muted != 0 ? 1 : 0) + " self=" + (self ? "yes" : "no") + " context=" + data.context.ToString("B"));
+		level = next;
+		muted = data.muted != 0;
+		if (!self && lockVolume && !restoring && lockLevel >= 0 && next != lockLevel) {
+			restoring = true;
+			try {
+				if (IsHandleCreated) BeginInvoke(new Action(delegate {
+					try { Audio(lockLevel); LogLine("lock restore " + next + "% -> " + lockLevel + "%"); }
+					finally { restoring = false; }
+				}));
+				else restoring = false;
+			} catch (Exception) { restoring = false; }
+		}
+		if (IsHandleCreated) BeginInvoke(new Action(delegate { Invalidate(); }));
+	}
+
+	void EnsureWatch(Device d, Volume v) {
+		if (watchVolume != null && endpointId != null) return;
+		StopWatch();
+		watchDevice = d;
+		watchVolume = v;
+		sink = new VolumeSink(this);
+		watchVolume.Register(sink);
+		LogLine("watch endpoint ready");
+	}
+
+	void StopWatch() {
+		try { if (watchVolume != null && sink != null) watchVolume.Unregister(sink); } catch (Exception) { }
+		if (watchVolume != null) { try { Marshal.ReleaseComObject(watchVolume); } catch (Exception) { } }
+		if (watchDevice != null) { try { Marshal.ReleaseComObject(watchDevice); } catch (Exception) { } }
+		watchVolume = null;
+		watchDevice = null;
+		sink = null;
+	}
+
+	delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+	[DllImport("user32.dll")]
+	static extern IntPtr SetWindowsHookEx(int idHook, HookProc proc, IntPtr module, uint threadId);
+
+	[DllImport("user32.dll")]
+	static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+	[DllImport("user32.dll")]
+	static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct KeyInfo { public uint vk; public uint scan; public uint flags; public uint time; public IntPtr extra; }
+
+	void StartKeyHook() {
+		hookProc = OnKey;
+		keyHook = SetWindowsHookEx(13, hookProc, IntPtr.Zero, 0);
+		if (keyHook == IntPtr.Zero) LogLine("hid volume hook unavailable");
+	}
+
+	void StopKeyHook() {
+		if (keyHook != IntPtr.Zero) { UnhookWindowsHookEx(keyHook); keyHook = IntPtr.Zero; }
+	}
+
+	IntPtr OnKey(int nCode, IntPtr wParam, IntPtr lParam) {
+		if (nCode >= 0 && (wParam == (IntPtr)0x100 || wParam == (IntPtr)0x104)) {
+			KeyInfo info = (KeyInfo)Marshal.PtrToStructure(lParam, typeof(KeyInfo));
+			if (info.vk == 0xAF) LogLine("hid volume-up");
+			else if (info.vk == 0xAE) LogLine("hid volume-down");
+			else if (info.vk == 0xAD) LogLine("hid volume-mute");
+		}
+		return CallNextHookEx(keyHook, nCode, wParam, lParam);
+	}
+
+	void NoteMiss() {
+		missCount++;
+		if (missCount < 5) return;
+		online = false;
+		if (absentSince == DateTime.MinValue) absentSince = DateTime.UtcNow;
+		StopWatch();
+		endpointId = null;
+		if (list != null) { try { Marshal.ReleaseComObject(list); } catch (Exception) { } list = null; }
 	}
 
 	void Audio(int cmd) {
@@ -354,35 +552,71 @@ partial class Duo : Form {
 		bool was = online;
 		int prev = level;
 		bool m = muted;
+		bool reached = false;
+		bool keep = false;
 		try {
-			if (list == null) list = (Devices)new Enumerator();
-			if (string.IsNullOrEmpty(endpointId)) endpointId = FindEndpointId();
-			if (string.IsNullOrEmpty(endpointId)) throw new COMException();
-			list.GetDevice(endpointId, out d);
+			if (watchVolume != null && watchDevice != null) {
+				d = watchDevice;
+				v = watchVolume;
+				keep = true;
+			} else {
+				if (list == null) list = (Devices)new Enumerator();
+				if (!EndpointListed(endpointId)) endpointId = FindEndpointId();
+				if (string.IsNullOrEmpty(endpointId)) throw new COMException();
+				list.GetDevice(endpointId, out d);
+			}
 			int state;
 			d.State(out state);
-			online = state == 1;
-			if (online) {
-				Guid iid = typeof(Volume).GUID, ctx = Guid.Empty;
+			if (state != 1) throw new COMException();
+			if (v == null) {
+				Guid iid = typeof(Volume).GUID;
 				d.Activate(ref iid, 23, IntPtr.Zero, out v);
-				if (!was && cmd == -1) cmd = start;
-				int mute;
-				v.GetMute(out mute);
-				if (cmd == -2) { mute = 1 - mute; v.SetMute(mute, ref ctx); }
-				if (cmd >= 0) v.Set(cmd / 100f, ref ctx);
-				float value;
-				v.Get(out value);
-				level = (int)Math.Round(value * 100);
-				muted = mute != 0;
 			}
+			if (!shotMode && watchVolume == null) {
+				EnsureWatch(d, v);
+				keep = true;
+			}
+			Guid ctx = SelfContext;
+			string reason = null;
+			if (cmd == -1 && autoApply) {
+				if (!everOnline) { cmd = start; reason = "startup"; }
+				else if (!online && absentSince != DateTime.MinValue && DateTime.UtcNow - absentSince >= TimeSpan.FromSeconds(3)) {
+					cmd = start;
+					reason = "reconnect";
+				}
+			} else if (cmd >= 0) reason = restoring ? "lock" : "user";
+			int mute;
+			v.GetMute(out mute);
+			if (cmd == -2) {
+				mute = 1 - mute;
+				v.SetMute(mute, ref ctx);
+				LogVolume(mute != 0 ? "mute-on" : "mute-off", level < 0 ? 0 : level);
+			}
+			if (cmd >= 0) {
+				v.Set(cmd / 100f, ref ctx);
+				LogVolume(reason ?? "user", cmd);
+				if (lockVolume && !restoring) lockLevel = cmd;
+			}
+			float value;
+			v.Get(out value);
+			level = (int)Math.Round(value * 100);
+			muted = mute != 0;
+			if (lockVolume && lockLevel < 0) lockLevel = level;
+			online = true;
+			everOnline = true;
+			missCount = 0;
+			absentSince = DateTime.MinValue;
+			reached = true;
 		} catch (Exception) {
-			online = false;
-			endpointId = null;
-			if (list != null) { try { Marshal.ReleaseComObject(list); } catch (Exception) { } list = null; }
+			if (keep) StopWatch();
+			NoteMiss();
 		} finally {
-			if (v != null) Marshal.ReleaseComObject(v);
-			if (d != null) Marshal.ReleaseComObject(d);
+			if (!keep) {
+				if (v != null) Marshal.ReleaseComObject(v);
+				if (d != null) Marshal.ReleaseComObject(d);
+			}
 		}
+		if (!reached && was == online && status.Text != "") return;
 		if (was == online && prev == level && m == muted && status.Text != "") return;
 		status.Text = online ? "●   USB   /   Подключено" : "○   USB   /   Нет подключения";
 		status.ForeColor = online ? Color.FromArgb(97, 226, 168) : soft;
@@ -500,6 +734,8 @@ partial class Duo : Form {
 		if (disposing) {
 			timer.Stop();
 			timer.Dispose();
+			StopWatch();
+			StopKeyHook();
 			if (tray != null) { tray.Visible = false; tray.Dispose(); }
 		}
 		base.Dispose(disposing);

@@ -39,7 +39,11 @@ bin\DuoControl.exe /screenshot docs
 
 ## Скриншоты
 
-Главное окно и диалог прошивки появятся здесь после первой сборки в CI: изображения снимаются с реального `DuoControl.exe`.
+Снимки сняты с собранного `DuoControl.exe` через `DrawToBitmap`.
+
+![Главное окно DuoControl](docs/main.png)
+
+![Диалог прошивки](docs/firmware.png)
 
 ## Важно
 

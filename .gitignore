@@ -1,5 +1,10 @@
 bin/
 obj/
+dist/
+shots/
 *.exe
 *.zip
 *.bin
+*.part
+*.user
+.vs/

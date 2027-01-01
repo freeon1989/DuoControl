@@ -1,0 +1,74 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build DuoControl.exe
+        run: dotnet build DuoControl.csproj -c Release --nologo
+
+      - name: Capture real form screenshots
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "bin\DuoControl.exe"
+          if (-not (Test-Path $exe)) { throw "DuoControl.exe was not built" }
+          $out = Join-Path $PWD "shots"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $p = Start-Process -FilePath $exe -ArgumentList @("/screenshot", $out) -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path (Join-Path $out "screenshot-error.txt")) { Get-Content (Join-Path $out "screenshot-error.txt") }
+            throw "Screenshot capture failed with exit code $($p.ExitCode)"
+          }
+          foreach ($name in @("main.png", "firmware.png")) {
+            $path = Join-Path $out $name
+            if (-not (Test-Path $path)) { throw "Missing screenshot $name" }
+            if ((Get-Item $path).Length -lt 20000) { throw "Screenshot $name is too small to be a real render" }
+          }
+
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item bin\DuoControl.exe dist\DuoControl.exe
+          Compress-Archive -Path dist\DuoControl.exe -DestinationPath dist\DuoControl.zip -Force
+          Copy-Item shots\main.png dist\main.png
+          Copy-Item shots\firmware.png dist\firmware.png
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuoControl
+          path: dist\*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DuoControl
+          path: dist
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag dist\DuoControl.exe dist\DuoControl.zip --title "DuoControl $tag" --notes "Неофициальная панель управления JBL Quantum Duo.`n`nСкачайте DuoControl.exe или DuoControl.zip. Прошивка колонок в релиз не входит: программа загружает официальный архив V46 с сайта JBL и проверяет SHA-256.`n`nUnofficial control panel for JBL Quantum Duo. Firmware is downloaded from the official JBL site and verified by SHA-256."
